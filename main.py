@@ -4,27 +4,126 @@ Patuá Solar — Sistema Web Completo v4 (Supabase)
   /usina  → somente leitura
 Deploy: uvicorn main:app --host 0.0.0.0 --port $PORT
 """
-import re, json, os, io
+import re, json, os, io, base64
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 import pdfplumber
+import httpx
 from supabase import create_client, Client
 
 app = FastAPI()
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://mrxvcczkshsdpzbmjzwh.supabase.co")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1yeHZjY3prc2hzZHB6Ym1qendoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI3MDUzNDIsImV4cCI6MjA5ODI4MTM0Mn0.MmON1h6yRnbk9alczXUmaTv4_0Y8CMXyTrMn9em89W0")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "re_LqPjeYAQ_DVASPcxBJsFBYUA4i1ETTHvC")
 sb: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
+EMAIL_REMETENTE  = "Patuá Solar <contato@patua.mtecenergia.com.br>"
+EMAIL_REPLY_TO   = "thiago.miranda@mtecenergia.com.br"
+
 CLIENTES_CONFIG = {
-    "Real Evolution": {"cod":"2972408-2","cod_instalacao":"1071042","end":"SQNW 109",        "tarifa_neo":0.97030,"tarifa_mtec":0.77624,"desconto":0.20,"fim":"Jul/27","prog":68},
-    "SQS 314":        {"cod":"3079816-7","cod_instalacao":"1815",   "end":"SQS 314",          "tarifa_neo":0.99926,"tarifa_mtec":0.81939,"desconto":0.18,"fim":"Ago/26","prog":90},
-    "Oasis Design":   {"cod":"3079816",  "cod_instalacao":"1214090","end":"Águas Claras",     "tarifa_neo":0.95975,"tarifa_mtec":0.76780,"desconto":0.20,"fim":"Mar/27","prog":58},
-    "Bello Trigo":    {"cod":"3140795",  "cod_instalacao":"1396714","end":"Jardim Botânico",  "tarifa_neo":0.98049,"tarifa_mtec":0.78439,"desconto":0.20,"fim":"Ago/27","prog":42},
-    "Versato":        {"cod":"—",        "cod_instalacao":None,     "end":"Brasília-DF",      "tarifa_neo":1.03640,"tarifa_mtec":0.82912,"desconto":0.20,"fim":"Ago/27","prog":42},
+    "Real Evolution": {"cod":"2972408-2","cod_instalacao":"1071042","end":"SQNW 109",       "email":"condominiorealevolution@gmail.com", "tarifa_neo":0.97030,"tarifa_mtec":0.77624,"desconto":0.20,"fim":"Jul/27","prog":68},
+    "SQS 314":        {"cod":"3079816-7","cod_instalacao":"1815",   "end":"SQS 314",         "email":"antonioaugustopinheiro54@gmail.com","tarifa_neo":0.99926,"tarifa_mtec":0.81939,"desconto":0.18,"fim":"Ago/26","prog":90},
+    "Oasis Design":   {"cod":"3079816",  "cod_instalacao":"1214090","end":"Águas Claras",    "email":"admoasisdesign@gmail.com",          "tarifa_neo":0.95975,"tarifa_mtec":0.76780,"desconto":0.20,"fim":"Mar/27","prog":58},
+    "Bello Trigo":    {"cod":"3140795",  "cod_instalacao":"1396714","end":"Jardim Botânico", "email":"joselaidepereira@gmail.com",        "tarifa_neo":0.98049,"tarifa_mtec":0.78439,"desconto":0.20,"fim":"Ago/27","prog":42},
+    "Versato":        {"cod":"—",        "cod_instalacao":None,     "end":"Brasília-DF",     "email":"versato.adm@gmail.com",             "tarifa_neo":1.03640,"tarifa_mtec":0.82912,"desconto":0.20,"fim":"Ago/27","prog":42},
 }
 COD_INSTALACAO_PARA_CLIENTE = {v["cod_instalacao"]: k for k, v in CLIENTES_CONFIG.items() if v["cod_instalacao"]}
+
+# ── Envio de e-mail via Resend ────────────────────────────────
+def _baixar_pdf(url: str) -> bytes:
+    """Baixa um PDF do Storage e retorna os bytes."""
+    r = httpx.get(url, timeout=30)
+    r.raise_for_status()
+    return r.content
+
+def enviar_email_pacote(registro: dict) -> dict:
+    """Envia e-mail com os 3 PDFs (fatura, boleto, relatório) para o cliente."""
+    cliente  = registro["cliente"]
+    ref_mes  = registro["ref_mes"]
+    cfg      = CLIENTES_CONFIG.get(cliente, {})
+    email_to = cfg.get("email")
+    if not email_to:
+        raise ValueError(f"E-mail do cliente {cliente} não configurado.")
+
+    brl = lambda v: f"R$ {float(v):,.2f}".replace(",","X").replace(".",",").replace("X",".")
+    valor_fmt = brl(registro.get("valor_cobrado", 0))
+    venc      = registro.get("vencimento_fatura") or "—"
+
+    # Monta anexos disponíveis
+    anexos = []
+    nomes = {
+        "url_relatorio": f"Relatorio_{cliente.replace(' ','_')}_{ref_mes.replace('/','_')}.pdf",
+        "url_fatura":    f"Fatura_Neoenergia_{cliente.replace(' ','_')}_{ref_mes.replace('/','_')}.pdf",
+        "url_boleto":    f"Boleto_Patua_{cliente.replace(' ','_')}_{ref_mes.replace('/','_')}.pdf",
+    }
+    for campo, nome in nomes.items():
+        url = registro.get(campo)
+        if url:
+            try:
+                conteudo = _baixar_pdf(url)
+                anexos.append({
+                    "filename": nome,
+                    "content":  base64.b64encode(conteudo).decode(),
+                })
+            except Exception:
+                pass  # não bloqueia se um arquivo falhar
+
+    html_body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#333">
+      <div style="background:#c8860a;padding:24px 32px;border-radius:8px 8px 0 0">
+        <h1 style="color:#fff;margin:0;font-size:20px">Patuá Solar</h1>
+        <p style="color:#fef3d8;margin:4px 0 0;font-size:13px">Gestão de Créditos de Energia</p>
+      </div>
+      <div style="background:#fff;padding:32px;border:1px solid #e4e4e0;border-top:none;border-radius:0 0 8px 8px">
+        <p style="font-size:15px">Prezado(a) <strong>{cliente}</strong>,</p>
+        <p style="color:#555;line-height:1.7">
+          Segue em anexo o pacote de documentos referente à competência <strong>{ref_mes}</strong>:
+        </p>
+        <ul style="color:#555;line-height:2;padding-left:20px">
+          <li>📋 <strong>Fatura Neoenergia</strong> — fatura de energia elétrica do mês</li>
+          <li>💰 <strong>Boleto Patuá Solar</strong> — vencimento em <strong>{venc}</strong> · valor: <strong>{valor_fmt}</strong></li>
+          <li>📄 <strong>Relatório de Créditos</strong> — demonstrativo detalhado da compensação</li>
+        </ul>
+        <div style="background:#fef3d8;border:1px solid #f0c96a;border-radius:8px;padding:16px 20px;margin:24px 0">
+          <p style="margin:0;font-size:14px;color:#7a5200">
+            <strong>Valor a pagar:</strong> {valor_fmt}<br>
+            <strong>Vencimento:</strong> {venc}
+          </p>
+        </div>
+        <p style="color:#555;line-height:1.7;font-size:13px">
+          Em caso de dúvidas, responda este e-mail que retornaremos em breve.
+        </p>
+        <p style="margin-top:24px;color:#555">Atenciosamente,<br>
+          <strong>Equipe Patuá Solar</strong><br>
+          <span style="font-size:12px;color:#9a9a94">patua.mtecenergia.com.br · (61) 3465-3366</span>
+        </p>
+      </div>
+      <p style="text-align:center;font-size:11px;color:#aaa;margin-top:16px">
+        Asa Sul CLS 312 Bloco D loja 34 · Brasília-DF · 70365-540
+      </p>
+    </div>
+    """
+
+    payload = {
+        "from":     EMAIL_REMETENTE,
+        "to":       [email_to],
+        "reply_to": EMAIL_REPLY_TO,
+        "subject":  f"Patuá Solar · Documentos {ref_mes} — {cliente}",
+        "html":     html_body,
+    }
+    if anexos:
+        payload["attachments"] = anexos
+
+    resp = httpx.post(
+        "https://api.resend.com/emails",
+        headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return resp.json()
 ORDEM = ["Real Evolution","SQS 314","Oasis Design","Bello Trigo","Versato"]
 
 HISTORICO_ECONOMIA = {
@@ -290,6 +389,37 @@ def registrar_relatorio(cliente: str, ref_mes: str, valor: float, economia: floa
         "emitido_em":        datetime.now().isoformat(),
     }).execute()
 
+# ── Supabase Storage ──────────────────────────────────────────
+BUCKET = "documentos"
+
+def _storage_path(tipo: str, cliente: str, ref_mes: str, ext: str = "pdf") -> str:
+    slug = cliente.lower().replace(" ", "_")
+    mes  = ref_mes.replace("/", "_")
+    return f"{tipo}/{slug}_{mes}.{ext}"
+
+def salvar_arquivo_storage(tipo: str, cliente: str, ref_mes: str, conteudo: bytes, mime: str = "application/pdf") -> str:
+    """Salva um arquivo no Supabase Storage e retorna a URL pública."""
+    path = _storage_path(tipo, cliente, ref_mes)
+    try:
+        sb.storage.from_(BUCKET).remove([path])
+    except Exception:
+        pass
+    sb.storage.from_(BUCKET).upload(
+        path=path,
+        file=conteudo,
+        file_options={"content-type": mime, "upsert": "true"},
+    )
+    res = sb.storage.from_(BUCKET).get_public_url(path)
+    return res
+
+def url_arquivo_storage(tipo: str, cliente: str, ref_mes: str) -> str | None:
+    path = _storage_path(tipo, cliente, ref_mes)
+    try:
+        url = sb.storage.from_(BUCKET).get_public_url(path)
+        return url
+    except Exception:
+        return None
+
 # ── Extração PDF ──────────────────────────────────────────────
 def extrair_pdf(conteudo_bytes: bytes) -> dict:
     with pdfplumber.open(io.BytesIO(conteudo_bytes)) as pdf:
@@ -511,6 +641,12 @@ async def api_upload(cliente: str = Form(...), fatura: UploadFile = File(...)):
     }
     salvar_base(base["clientes"])
 
+    # Salva a fatura Neoenergia no Storage
+    try:
+        salvar_arquivo_storage("faturas", cliente, label, conteudo)
+    except Exception:
+        pass  # não bloqueia se Storage falhar
+
     return {
         "ok": True, "cliente": cliente, "ref_mes": label,
         "consumo_faturavel":  calc["consumo_faturavel"],
@@ -538,17 +674,27 @@ async def api_relatorio(cliente: str = Form(...), observacoes: str = Form("")):
     except Exception as e:
         raise HTTPException(500, f"Erro ao gerar PDF: {e}")
 
+    # ── Salva PDF no Storage ───────────────────────────────────
+    ref_mes_label = c.get("ref_mes","—")
+    url_relatorio = None
+    try:
+        url_relatorio = salvar_arquivo_storage("relatorios", cliente, ref_mes_label, pdf_bytes)
+    except Exception:
+        pass
+
     # ── Registro permanente do relatório emitido (fonte única de verdade) ──
     economia = round((c["valor_sem_desconto"] or 0) - (c["valor_com_desconto"] or 0), 2)
-    registrar_relatorio(
-        cliente           = cliente,
-        ref_mes           = c.get("ref_mes","—"),
-        valor             = c.get("valor_com_desconto") or 0,
-        economia          = economia,
-        consumo           = c.get("consumo_faturavel") or 0,
-        saldo             = c.get("saldo_creditos") or 0,
-        vencimento_fatura = c.get("vencimento_fatura"),
-    )
+    sb.table("relatorios_emitidos").insert({
+        "cliente":           cliente,
+        "ref_mes":           ref_mes_label,
+        "valor_cobrado":     c.get("valor_com_desconto") or 0,
+        "economia":          economia,
+        "consumo_kwh":       c.get("consumo_faturavel") or 0,
+        "saldo_creditos":    c.get("saldo_creditos") or 0,
+        "vencimento_fatura": c.get("vencimento_fatura"),
+        "url_relatorio":     url_relatorio,
+        "emitido_em":        datetime.now().isoformat(),
+    }).execute()
 
     # Limpa o buffer: a fatura deixa de estar "pendente" pois virou relatório oficial
     c["pendente_relatorio"] = False
@@ -570,6 +716,48 @@ def api_historico_relatorios():
     out = sorted(ultimos.values(), key=lambda r: r["emitido_em"], reverse=True)
     return JSONResponse(out)
 
+@app.post("/api/boleto/{relatorio_id}")
+async def api_upload_boleto(relatorio_id: int, boleto: UploadFile = File(...)):
+    """Recebe o PDF do boleto, salva no Storage, registra a URL e dispara o e-mail ao cliente."""
+    if not boleto.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Envie um arquivo PDF")
+
+    res = sb.table("relatorios_emitidos").select("*").eq("id", relatorio_id).execute()
+    if not res.data:
+        raise HTTPException(404, "Relatório não encontrado.")
+    registro = res.data[0]
+    cliente  = registro["cliente"]
+    ref_mes  = registro["ref_mes"]
+
+    conteudo = await boleto.read()
+    try:
+        url_boleto = salvar_arquivo_storage("boletos", cliente, ref_mes, conteudo)
+    except Exception as e:
+        raise HTTPException(500, f"Erro ao salvar boleto: {e}")
+
+    # Atualiza registro com URL do boleto
+    sb.table("relatorios_emitidos").update({"url_boleto": url_boleto}).eq("id", relatorio_id).execute()
+    registro["url_boleto"] = url_boleto
+
+    # Dispara e-mail automático com os 3 anexos
+    email_enviado = False
+    email_erro    = None
+    try:
+        enviar_email_pacote(registro)
+        email_enviado = True
+        sb.table("relatorios_emitidos").update({"email_enviado_em": datetime.now().isoformat()}).eq("id", relatorio_id).execute()
+    except Exception as e:
+        email_erro = str(e)
+
+    return {
+        "ok":            True,
+        "url_boleto":    url_boleto,
+        "cliente":       cliente,
+        "ref_mes":       ref_mes,
+        "email_enviado": email_enviado,
+        "email_erro":    email_erro,
+    }
+
 @app.delete("/api/historico-relatorios/{relatorio_id}")
 def api_excluir_relatorio(relatorio_id: int):
     """Exclui um relatório do log. Todos os números do dashboard recalculam automaticamente
@@ -580,6 +768,62 @@ def api_excluir_relatorio(relatorio_id: int):
     registro = res.data[0]
     sb.table("relatorios_emitidos").delete().eq("id", relatorio_id).execute()
     return {"ok": True, "cliente": registro["cliente"], "ref_mes": registro["ref_mes"]}
+
+@app.get("/api/teste-email")
+def api_teste_email():
+    """Envia um e-mail de teste para thiago.miranda@mtecenergia.com.br.
+    Usa dados fictícios — não afeta nenhum cliente nem registro no banco."""
+    html_body = """
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#333">
+      <div style="background:#c8860a;padding:24px 32px;border-radius:8px 8px 0 0">
+        <h1 style="color:#fff;margin:0;font-size:20px">Patuá Solar</h1>
+        <p style="color:#fef3d8;margin:4px 0 0;font-size:13px">Gestão de Créditos de Energia</p>
+      </div>
+      <div style="background:#fff;padding:32px;border:1px solid #e4e4e0;border-top:none;border-radius:0 0 8px 8px">
+        <p style="font-size:15px">Olá, <strong>Thiago</strong>!</p>
+        <p style="color:#555;line-height:1.7">
+          Este é um <strong>e-mail de teste</strong> do sistema Patuá Solar.<br>
+          Se você está recebendo esta mensagem, o envio automático está funcionando corretamente. ✅
+        </p>
+        <div style="background:#fef3d8;border:1px solid #f0c96a;border-radius:8px;padding:16px 20px;margin:24px 0">
+          <p style="margin:0;font-size:14px;color:#7a5200">
+            <strong>Remetente:</strong> contato@patua.mtecenergia.com.br<br>
+            <strong>Reply-to:</strong> thiago.miranda@mtecenergia.com.br<br>
+            <strong>Destinatário teste:</strong> thiago.miranda@mtecenergia.com.br
+          </p>
+        </div>
+        <p style="color:#555;line-height:1.7;font-size:13px">
+          Responda este e-mail para confirmar que o reply-to está funcionando.
+        </p>
+        <p style="margin-top:24px;color:#555">Atenciosamente,<br>
+          <strong>Sistema Patuá Solar</strong><br>
+          <span style="font-size:12px;color:#9a9a94">patua.mtecenergia.com.br · (61) 3465-3366</span>
+        </p>
+      </div>
+      <p style="text-align:center;font-size:11px;color:#aaa;margin-top:16px">
+        Asa Sul CLS 312 Bloco D loja 34 · Brasília-DF · 70365-540
+      </p>
+    </div>
+    """
+    try:
+        resp = httpx.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "from":     EMAIL_REMETENTE,
+                "to":       ["thiago.miranda@mtecenergia.com.br"],
+                "reply_to": EMAIL_REPLY_TO,
+                "subject":  "✅ Teste Patuá Solar — e-mail automático funcionando",
+                "html":     html_body,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return {"ok": True, "mensagem": "E-mail de teste enviado para thiago.miranda@mtecenergia.com.br", "resend_id": resp.json().get("id")}
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(500, f"Erro Resend ({e.response.status_code}): {e.response.text}")
+    except Exception as e:
+        raise HTTPException(500, f"Erro ao enviar: {str(e)}")
 
 # ── HTML ──────────────────────────────────────────────────────
 def html_page(modo: str) -> str:
@@ -637,7 +881,7 @@ def html_page(modo: str) -> str:
       <div class="tbl-wrap"><table>
         <thead><tr>
           <th>Cliente</th><th>Mês ref.</th><th class="r">Valor cobrado</th>
-          <th class="r">Consumo</th><th>Emitido em</th><th class="r">Ação</th>
+          <th class="r">Consumo</th><th>Arquivos</th><th class="r">Ação</th>
         </tr></thead>
         <tbody id="tbody-hist"></tbody>
       </table></div>
@@ -729,19 +973,53 @@ async function carregarHistorico() {
     html = `<tr><td colspan="6" style="text-align:center;color:#9a9a94;padding:20px">Nenhum relatório emitido ainda.</td></tr>`;
   } else {
     for (const row of rows) {
-      const dt = new Date(row.emitido_em);
-      const fmt = dt.toLocaleDateString("pt-BR") + " " + dt.toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"});
+      const btnRel  = row.url_relatorio
+        ? `<a href="${row.url_relatorio}" target="_blank" class="btn-arquivo btn-rel">📄 Relatório</a>`
+        : `<span class="note">sem arquivo</span>`;
+      const btnFat  = row.url_fatura
+        ? `<a href="${row.url_fatura}"  target="_blank" class="btn-arquivo btn-fat">📋 Fatura</a>`
+        : '';
+      const btnBol  = row.url_boleto
+        ? `<a href="${row.url_boleto}"  target="_blank" class="btn-arquivo btn-bol">💰 Boleto</a>`
+        : `<label class="btn-arquivo btn-bol-up" title="Anexar boleto">
+             📎 Boleto
+             <input type="file" accept=".pdf" style="display:none" onchange="uploadBoleto(${row.id}, this)">
+           </label>`;
       html += `<tr>
         <td><span class="cn">${row.cliente}</span></td>
         <td>${row.ref_mes}</td>
         <td class="r"><span class="vd">${brl(row.valor_cobrado)}</span></td>
         <td class="r">${kwh(row.consumo_kwh)}</td>
-        <td>${fmt}</td>
-        <td class="r"><button class="btn-excluir-rel" onclick="excluirRelatorio(${row.id})" title="Excluir relatório">Excluir</button></td>
+        <td><div class="arq-group">${btnRel} ${btnFat} ${btnBol}</div></td>
+        <td class="r"><button class="btn-excluir-rel" onclick="excluirRelatorio(${row.id})">Excluir</button></td>
       </tr>`;
     }
   }
   document.getElementById("tbody-hist").innerHTML = html;
+}
+async function uploadBoleto(id, input) {
+  const file = input.files[0];
+  if (!file) return;
+  const label = input.closest("label");
+  label.textContent = "Enviando...";
+  const form = new FormData();
+  form.append("boleto", file);
+  try {
+    const r = await fetch(`/api/boleto/${id}`, { method:"POST", body: form });
+    const rj = await r.json();
+    if (!r.ok) {
+      alert("Erro: " + (rj.detail || "Falha ao enviar boleto."));
+    } else if (rj.email_enviado) {
+      alert(`✅ Boleto salvo e e-mail enviado com sucesso para ${rj.cliente}!`);
+    } else {
+      alert(`⚠️ Boleto salvo, mas houve um problema ao enviar o e-mail:\n${rj.email_erro}`);
+    }
+    await carregarHistorico();
+    await carregar();
+  } catch(e) {
+    alert("Erro de conexão: " + e.message);
+    label.textContent = "📎 Boleto";
+  }
 }
 async function excluirRelatorio(id) {
   if (!confirm("Excluir este relatório? O cliente ficará liberado para reprocessar a fatura.")) return;
@@ -852,6 +1130,17 @@ select:focus{{border-color:var(--sol)}}
 .btn-excluir-rel{{font-size:11px;font-weight:600;padding:5px 12px;border-radius:6px;
   border:1px solid #f5b8b8;background:#fdeaea;color:#b03030;cursor:pointer}}
 .btn-excluir-rel:hover{{background:#f8d4d4}}
+.arq-group{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}}
+.btn-arquivo{{display:inline-flex;align-items:center;font-size:11px;font-weight:600;
+  padding:4px 10px;border-radius:6px;text-decoration:none;cursor:pointer;white-space:nowrap;border:1px solid}}
+.btn-rel{{background:#e8f0fe;color:#1a56a0;border-color:#b8ccf5}}
+.btn-rel:hover{{background:#d0e4fd}}
+.btn-fat{{background:#f3f0fe;color:#5b34a0;border-color:#ccc0f5}}
+.btn-fat:hover{{background:#e8e0fd}}
+.btn-bol{{background:var(--grn-bg);color:var(--grn);border-color:#b8dbbe}}
+.btn-bol:hover{{background:#d8f0dc}}
+.btn-bol-up{{background:#fff8e8;color:var(--sol);border-color:var(--sol-bord);border-style:dashed}}
+.btn-bol-up:hover{{background:var(--sol-bg)}}
 .footer{{text-align:center;font-size:11px;color:var(--txt3);margin-top:32px;padding-top:18px;border-top:1px solid var(--bord)}}
 </style></head>
 <body>
