@@ -21,6 +21,7 @@ sb: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 EMAIL_REMETENTE  = "Patuá Solar <contato@patua.mtecenergia.com.br>"
 EMAIL_REPLY_TO   = "thiago.miranda@mtecenergia.com.br"
+EMAIL_CC         = ["thiago.miranda@mtecenergia.com.br", "murilo.moyses@gmail.com", "comercial@mtecenergia.com.br"]
 
 CLIENTES_CONFIG = {
     "Real Evolution": {"cod":"2972408-2","cod_instalacao":"1071042","end":"SQNW 109",       "email":"condominiorealevolution@gmail.com", "tarifa_neo":0.97030,"tarifa_mtec":0.77624,"desconto":0.20,"fim":"Jul/27","prog":68},
@@ -109,6 +110,7 @@ def enviar_email_pacote(registro: dict) -> dict:
     payload = {
         "from":     EMAIL_REMETENTE,
         "to":       [email_to],
+        "cc":       EMAIL_CC,
         "reply_to": EMAIL_REPLY_TO,
         "subject":  f"Patuá Solar · Documentos {ref_mes} — {cliente}",
         "html":     html_body,
