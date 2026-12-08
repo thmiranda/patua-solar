@@ -1,25 +1,32 @@
 """
-Patuá Solar — Sistema Web Completo v4
+Patuá Solar — Sistema Web Completo v6
 Persistência via Supabase (dados nunca somem)
-  /gestor → dashboard + upload + relatório
+  /gestor → dashboard + upload + relatório + envio de email
   /usina  → somente leitura
 
 Variáveis de ambiente necessárias no Render:
-  SUPABASE_URL  → URL do projeto Supabase
-  SUPABASE_KEY  → chave anon/public do Supabase
+  SUPABASE_URL    → URL do projeto Supabase
+  SUPABASE_KEY    → chave anon/public do Supabase
+  RESEND_API_KEY  → chave API do Resend (re_...)
 """
-import re, json, os, io
+import re, json, os, io, base64
 from pathlib import Path
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 import pdfplumber
+import httpx
 
 app = FastAPI()
 
 # ── Supabase ──────────────────────────────────────────────────
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+
+# ── Resend (email) ────────────────────────────────────────────
+RESEND_API_KEY   = os.environ.get("RESEND_API_KEY", "")
+EMAIL_REMETENTE  = "Patuá Solar <contato@patua.mtecenergia.com.br>"
+EMAIL_REPLY_TO   = "thiago.miranda@mtecenergia.com.br"
 
 def get_sb():
     from supabase import create_client
@@ -30,12 +37,12 @@ DADOS_PATH = Path("data/dashboard.json")
 DADOS_PATH.parent.mkdir(exist_ok=True)
 
 CLIENTES_CONFIG = {
-    "Real Evolution": {"cod":"2972408-2",  "end":"SQNW 109",        "tarifa_neo":0.97030,"tarifa_mtec":0.77624,"desconto":0.20,"fim":"Jul/27","prog":68},
-    "SQS 314":        {"cod":"3079816-7",  "end":"SQS 314",          "tarifa_neo":0.99926,"tarifa_mtec":0.81939,"desconto":0.18,"fim":"Ago/26","prog":90},
-    "Oasis Design":   {"cod":"3079816",    "end":"Águas Claras",     "tarifa_neo":0.95975,"tarifa_mtec":0.76780,"desconto":0.20,"fim":"Mar/27","prog":58},
-    "Bello Trigo":    {"cod":"3140795",    "end":"Jardim Botânico",  "tarifa_neo":0.98049,"tarifa_mtec":0.78439,"desconto":0.20,"fim":"Ago/27","prog":42},
-    "Versato":        {"cod":"—",          "end":"Brasília-DF",      "tarifa_neo":1.03640,"tarifa_mtec":0.82912,"desconto":0.20,"fim":"Ago/27","prog":42},
-    "Ki Preço":       {"cod":"1058345009", "end":"Recanto das Emas", "tarifa_neo":1.07400,"tarifa_mtec":0.83772,"desconto":0.22,"fim":"Nov/28","prog":4},
+    "Real Evolution": {"cod":"2972408-2",  "cod_instalacao":"1071042",  "end":"SQNW 109",        "email":"condominiorealevolution@gmail.com",  "tarifa_neo":0.97030,"tarifa_mtec":0.77624,"desconto":0.20,"fim":"Jul/27","prog":68},
+    "SQS 314":        {"cod":"3079816-7",  "cod_instalacao":"1815",      "end":"SQS 314",          "email":"antonioaugustopinheiro54@gmail.com", "tarifa_neo":0.99926,"tarifa_mtec":0.81939,"desconto":0.18,"fim":"Ago/26","prog":90},
+    "Oasis Design":   {"cod":"3079816",    "cod_instalacao":"1214090",   "end":"Águas Claras",     "email":"admoasisdesign@gmail.com",           "tarifa_neo":0.95975,"tarifa_mtec":0.76780,"desconto":0.20,"fim":"Mar/27","prog":58},
+    "Bello Trigo":    {"cod":"3140795",    "cod_instalacao":"1396714",   "end":"Jardim Botânico",  "email":"joselaidepereira@gmail.com",         "tarifa_neo":0.98049,"tarifa_mtec":0.78439,"desconto":0.20,"fim":"Ago/27","prog":42},
+    "Versato":        {"cod":"—",          "cod_instalacao":None,         "end":"Brasília-DF",      "email":"versato.adm@gmail.com",              "tarifa_neo":1.03640,"tarifa_mtec":0.82912,"desconto":0.20,"fim":"Ago/27","prog":42},
+    "Ki Preço":       {"cod":"1058345009", "cod_instalacao":"1058345009","end":"Recanto das Emas", "email":None,                                 "tarifa_neo":1.07400,"tarifa_mtec":0.83772,"desconto":0.22,"fim":"Nov/28","prog":4},
 }
 ORDEM = ["Real Evolution","SQS 314","Oasis Design","Bello Trigo","Versato","Ki Preço"]
 
@@ -144,6 +151,89 @@ def registrar_emissao(cliente: str, ref_mes: str, valores: dict, observacoes: st
     })
     salvar(d)
 
+# ── Envio de e-mail via Resend ────────────────────────────────
+def enviar_email_relatorio(cliente: str, pdf_bytes: bytes, ref_mes: str, valores: dict) -> dict:
+    """Envia o relatório PDF por e-mail ao cliente via Resend."""
+    cfg      = CLIENTES_CONFIG.get(cliente, {})
+    email_to = cfg.get("email")
+    if not email_to:
+        return {"ok": False, "motivo": f"E-mail do cliente '{cliente}' não configurado."}
+    if not RESEND_API_KEY:
+        return {"ok": False, "motivo": "RESEND_API_KEY não configurada no servidor."}
+
+    brl = lambda v: f"R$ {float(v):,.2f}".replace(",","X").replace(".",",").replace("X",".")
+
+    vc       = valores.get("valor_com_desconto", 0)
+    vs       = valores.get("valor_sem_desconto", 0)
+    consumo  = valores.get("consumo_faturavel",  0)
+    saldo    = valores.get("saldo_creditos",      0)
+    economia = round(vs - vc, 2) if vs and vc else 0
+    desconto = int(cfg.get("desconto", 0) * 100)
+
+    corpo_html = f"""
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#333">
+      <div style="background:#8dc63f;padding:20px 28px;border-radius:8px 8px 0 0">
+        <h2 style="color:#fff;margin:0;font-size:20px">Patuá Solar</h2>
+        <p style="color:rgba(255,255,255,.85);margin:4px 0 0;font-size:13px">Relatório de Créditos de Energia — {ref_mes.upper()}</p>
+      </div>
+      <div style="background:#f9f9f9;padding:28px;border-radius:0 0 8px 8px;border:1px solid #e4e4e0;border-top:none">
+        <p style="margin:0 0 20px">Prezado(a) cliente,</p>
+        <p style="margin:0 0 20px">Segue em anexo o relatório detalhado de créditos de energia referente ao mês de <strong>{ref_mes}</strong>.</p>
+        <table style="width:100%;border-collapse:collapse;margin-bottom:20px">
+          <tr style="background:#fff;border:1px solid #e4e4e0">
+            <td style="padding:12px 14px;font-size:13px;color:#666">Consumo faturável</td>
+            <td style="padding:12px 14px;font-size:14px;font-weight:600;text-align:right">{(consumo or 0):,} kWh</td>
+          </tr>
+          <tr style="background:#f9f9f9;border:1px solid #e4e4e0">
+            <td style="padding:12px 14px;font-size:13px;color:#666">Valor sem desconto (Neoenergia)</td>
+            <td style="padding:12px 14px;font-size:14px;text-align:right">{brl(vs)}</td>
+          </tr>
+          <tr style="background:#fff;border:1px solid #e4e4e0">
+            <td style="padding:12px 14px;font-size:13px;color:#666">Valor Patuá ({desconto}% desconto)</td>
+            <td style="padding:12px 14px;font-size:14px;font-weight:700;color:#2d7a3a;text-align:right">{brl(vc)}</td>
+          </tr>
+          <tr style="background:#e8f5eb;border:1px solid #b8dbbe">
+            <td style="padding:12px 14px;font-size:13px;font-weight:600;color:#2d7a3a">Economia gerada</td>
+            <td style="padding:12px 14px;font-size:16px;font-weight:700;color:#2d7a3a;text-align:right">{brl(economia)}</td>
+          </tr>
+        </table>
+        <p style="font-size:12px;color:#888;margin:0 0 8px">Saldo de créditos para o próximo ciclo: <strong>{(saldo or 0):,} kWh</strong></p>
+        <hr style="border:none;border-top:1px solid #e4e4e0;margin:20px 0">
+        <p style="font-size:12px;color:#aaa;margin:0">
+          Patuá Solar · Asa Sul CLS 312 Bloco D loja 34, Brasília-DF<br>
+          mtecenergia.com.br · (61) 3465-3366
+        </p>
+      </div>
+    </div>
+    """
+
+    pdf_b64  = base64.b64encode(pdf_bytes).decode()
+    nome_pdf = f"Relatorio_Patua_{ref_mes.replace('/','-')}.pdf"
+
+    payload = {
+        "from":    EMAIL_REMETENTE,
+        "to":      [email_to],
+        "reply_to": EMAIL_REPLY_TO,
+        "subject": f"Patuá Solar — Relatório de Créditos {ref_mes}",
+        "html":    corpo_html,
+        "attachments": [{"filename": nome_pdf, "content": pdf_b64}],
+    }
+
+    try:
+        resp = httpx.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code in (200, 201):
+            return {"ok": True, "email_to": email_to, "id": resp.json().get("id")}
+        else:
+            return {"ok": False, "motivo": f"Resend retornou {resp.status_code}: {resp.text}"}
+    except Exception as e:
+        return {"ok": False, "motivo": str(e)}
+
+
 # ── Extração PDF ──────────────────────────────────────────────
 def extrair_pdf(conteudo_bytes: bytes) -> dict:
     with pdfplumber.open(io.BytesIO(conteudo_bytes)) as pdf:
@@ -161,13 +251,17 @@ def extrair_pdf(conteudo_bytes: bytes) -> dict:
     if m:
         d["creditos_utilizados"] = int(float(m.group(1).replace(',','.')))
     else:
-        # Fallback: fatura sem GD ativo — calcula pelo medidor (leitura atual - leitura anterior)
-        # Ex: "1444572 Energia Ativa Único 54.805,00 59.128,00 1,00000 100,00"
-        m2 = re.search(r'Energia Ativa\s+\S+\s+([\d.]+,\d+)\s+([\d.]+,\d+)\s+[\d.,]+\s+([\d.]+,\d+)', texto_norm)
+        # Fallback: fatura sem GD ativo — calcula pelo medidor (leitura atual - leitura anterior) × constante
+        # Formato: "145543 Energia Ativa Único 921,00 1.242,00 10,00000 100,00"
+        # Grupos:   medidor  grandeza  posto  leit_ant  leit_atu  constante  consumo_faturado
+        m2 = re.search(r'Energia Ativa\s+\S+\s+([\d.]+,\d+)\s+([\d.]+,\d+)\s+([\d.,]+)\s+([\d.]+,\d+)', texto_norm)
         if m2:
-            leit_ant = int(float(m2.group(1).replace('.','').replace(',','.')))
-            leit_atu = int(float(m2.group(2).replace('.','').replace(',','.')))
-            d["creditos_utilizados"] = leit_atu - leit_ant
+            leit_ant   = float(m2.group(1).replace('.','').replace(',','.'))
+            leit_atu   = float(m2.group(2).replace('.','').replace(',','.'))
+            constante  = float(m2.group(3).replace('.','').replace(',','.'))
+            if constante <= 0:
+                constante = 1.0
+            d["creditos_utilizados"] = int(round((leit_atu - leit_ant) * constante))
         else:
             # Último fallback: consumo da tabela histórica do mês atual
             ref = d.get("ref_mes","")
@@ -393,9 +487,114 @@ async def api_relatorio(cliente: str = Form(...), observacoes: str = Form("")):
         "observacoes": observacoes.strip(),
     })
     salvar(d)
+    # Disparo automático de e-mail (não bloqueia o download em caso de falha)
+    email_result = enviar_email_relatorio(cliente, pdf_bytes, c.get("ref_mes","—"), {
+        "valor_sem_desconto": c.get("valor_sem_desconto"),
+        "valor_com_desconto": c.get("valor_com_desconto"),
+        "consumo_faturavel":  c.get("consumo_faturavel"),
+        "saldo_creditos":     c.get("saldo_creditos"),
+    })
+    if email_result.get("ok"):
+        # Registra envio no histórico de emissões
+        d2 = carregar()
+        em = next((e for e in reversed(d2.get("emissoes",[])) if e["cliente"]==cliente), None)
+        if em:
+            em["email_enviado"] = email_result.get("email_to")
+            em["email_data"]    = datetime.now().strftime("%d/%m/%Y %H:%M")
+            salvar(d2)
+    else:
+        print(f"[Email] Não enviado para {cliente}: {email_result.get('motivo')}")
+
+    nome = f"Relatorio_{cliente.replace(' ','_')}_{datetime.now().strftime('%Y%m')}.pdf"
+    return Response(content=pdf_bytes, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{nome}"',
+                             "X-Email-Status": "sent" if email_result.get("ok") else "skipped",
+                             "X-Email-To": email_result.get("email_to","") or ""})
+
+@app.get("/api/relatorio/{cliente}")
+async def api_relatorio_download(cliente: str):
+    """Baixa (ou regera) o relatório do cliente atual — útil quando o PDF não foi salvo."""
+    if cliente not in CLIENTES_CONFIG:
+        raise HTTPException(400, f"Cliente '{cliente}' não encontrado")
+    try:
+        pdf_bytes = gerar_relatorio_pdf(cliente)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except Exception as e:
+        raise HTTPException(500, f"Erro ao gerar PDF: {e}")
     nome = f"Relatorio_{cliente.replace(' ','_')}_{datetime.now().strftime('%Y%m')}.pdf"
     return Response(content=pdf_bytes, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{nome}"'})
+
+
+@app.post("/api/resetar-cliente")
+async def api_resetar_cliente(cliente: str = Form(...)):
+    """Reseta o estado de um cliente para 'aguardando' — permite reprocessar a fatura do mês."""
+    if cliente not in CLIENTES_CONFIG:
+        raise HTTPException(400, f"Cliente '{cliente}' não encontrado")
+    d = carregar()
+    c = d["clientes"].get(cliente)
+    if not c:
+        raise HTTPException(404, "Cliente não encontrado nos dados")
+    ref_mes_anterior = c.get("ref_mes")
+    # Remove a emissão do histórico (a mais recente deste cliente)
+    if "emissoes" in d:
+        for i in range(len(d["emissoes"])-1, -1, -1):
+            if d["emissoes"][i]["cliente"] == cliente:
+                valor_removido = d["emissoes"][i].get("faturamento") or 0
+                d["emissoes"].pop(i)
+                # Subtrai do acumulado histórico
+                d["acumulado_historico"] = round(d.get("acumulado_historico", 0) - valor_removido, 2)
+                break
+    # Reseta o cliente
+    cfg = CLIENTES_CONFIG[cliente]
+    d["clientes"][cliente] = {
+        "consumo_faturavel": None, "valor_sem_desconto": None,
+        "valor_com_desconto": None, "saldo_creditos": None,
+        "ref_mes": None, "status": "aguardando",
+        "creditos_utilizados": None, "tarifa_neo": cfg["tarifa_neo"],
+        "data_fatura": None, "data_relatorio": None,
+    }
+    # Recalcula faturamento do mês
+    label = ref_mes_anterior or d.get("ref_mes","")
+    ativos = [cl for cl in d["clientes"].values() if cl.get("status") == "ativo" and cl.get("ref_mes") == label]
+    d["faturamento_mes"] = round(sum(x["valor_com_desconto"] or 0 for x in ativos), 2)
+    d["consumo_mes_kwh"] = sum(x["consumo_faturavel"] or 0 for x in ativos)
+    # Atualiza histórico mensal
+    ex = next((h for h in d.get("historico_mensal",[]) if h["mes"] == label), None)
+    if ex:
+        ex["total"] = d["faturamento_mes"]
+    salvar(d)
+    return {"ok": True, "cliente": cliente, "mensagem": f"Cliente resetado. Pode reprocessar a fatura de {ref_mes_anterior or 'qualquer mês'}."}
+
+
+@app.post("/api/enviar-email")
+async def api_enviar_email(cliente: str = Form(...)):
+    """Reenvia o relatório do mês atual por e-mail (caso o automático tenha falhado)."""
+    if cliente not in CLIENTES_CONFIG:
+        raise HTTPException(400, f"Cliente '{cliente}' não encontrado")
+    cfg = CLIENTES_CONFIG[cliente]
+    if not cfg.get("email"):
+        raise HTTPException(422, f"E-mail do cliente '{cliente}' não está configurado.")
+    d = carregar()
+    c = d["clientes"].get(cliente, {})
+    if c.get("status") == "aguardando":
+        raise HTTPException(422, "Nenhum relatório processado para este cliente ainda.")
+    # Regera o PDF para reenvio
+    try:
+        pdf_bytes = gerar_relatorio_pdf(cliente)
+    except Exception as e:
+        raise HTTPException(500, f"Erro ao regerar PDF: {e}")
+    result = enviar_email_relatorio(cliente, pdf_bytes, c.get("ref_mes","—"), {
+        "valor_sem_desconto": c.get("valor_sem_desconto"),
+        "valor_com_desconto": c.get("valor_com_desconto"),
+        "consumo_faturavel":  c.get("consumo_faturavel"),
+        "saldo_creditos":     c.get("saldo_creditos"),
+    })
+    if not result.get("ok"):
+        raise HTTPException(500, result.get("motivo","Falha no envio"))
+    return {"ok": True, "email_to": result.get("email_to"), "cliente": cliente, "ref_mes": c.get("ref_mes")}
+
 
 # ── HTML ──────────────────────────────────────────────────────
 def html_page(modo: str) -> str:
@@ -516,6 +715,34 @@ async function gerarRelatorio() {
     res.className="upload-resultado res-err";res.innerHTML="Erro: "+e.message;res.style.display="block";
   }
   btn.disabled=false;btn.textContent="Baixar relatório PDF";
+}
+async function baixarRelatorioExistente(cliente) {
+  const a=document.createElement("a");
+  a.href=`/api/relatorio/${encodeURIComponent(cliente)}`;
+  a.download=`Relatorio_${cliente.replace(/ /g,"_")}.pdf`;
+  a.click();
+}
+async function resetarCliente(cliente) {
+  if(!confirm(`Resetar ${cliente}? O relatório emitido será removido do histórico e você poderá reprocessar a fatura.`))return;
+  const form=new FormData();form.append("cliente",cliente);
+  try{
+    const r=await fetch("/api/resetar-cliente",{method:"POST",body:form});
+    const rj=await r.json();
+    if(r.ok){alert(`✓ ${rj.mensagem}`);}
+    else{alert("Erro: "+(rj.detail||"Falha"));}
+  }catch(e){alert("Erro: "+e.message);}
+  await carregar();
+}
+async function reenviarEmail(cliente) {
+  if(!confirm(`Reenviar relatório por e-mail para ${cliente}?`))return;
+  const form=new FormData();form.append("cliente",cliente);
+  try{
+    const r=await fetch("/api/enviar-email",{method:"POST",body:form});
+    const rj=await r.json();
+    if(r.ok){alert(`✓ E-mail enviado para ${rj.email_to}`);}
+    else{alert("Erro: "+(rj.detail||"Falha no envio"));}
+  }catch(e){alert("Erro: "+e.message);}
+  await carregar();
 }
 """ if is_gestor else ""
 
@@ -659,9 +886,9 @@ select:focus{{border-color:var(--sol)}}
         <thead><tr>
           <th>Data emissão</th><th>Cliente</th><th>Referência</th>
           <th class="r">Faturamento</th><th class="r">Consumo</th><th class="r">Saldo</th>
-          <th>Observações</th>
+          <th>E-mail</th><th>Observações</th>
         </tr></thead>
-        <tbody id="tbody-hist"><tr><td colspan="7" style="text-align:center;color:var(--txt3);padding:20px">Carregando...</td></tr></tbody>
+        <tbody id="tbody-hist"><tr><td colspan="8" style="text-align:center;color:var(--txt3);padding:20px">Carregando...</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -703,7 +930,11 @@ async function carregar(){{
     tCom+=c.valor_com_desconto||0;tKwh+=c.consumo_faturavel||0;tSal+=c.saldo_creditos||0;
     let relCell="—";
     if(!pend&&c.data_relatorio){{
-      relCell=`<span class="tag-rel">✓ ${{c.data_relatorio}}<span class="rel-detail">${{BRL(c.valor_com_desconto)}} · ${{(c.consumo_faturavel||0).toLocaleString("pt-BR")}} kWh</span></span>`;
+      relCell=`<span class="tag-rel">✓ ${{c.data_relatorio}}<span class="rel-detail">${{BRL(c.valor_com_desconto)}} · ${{(c.consumo_faturavel||0).toLocaleString("pt-BR")}} kWh</span></span>
+      <div style="margin-top:5px;display:flex;gap:6px">
+        <button onclick="baixarRelatorioExistente('${{nome}}')" style="font-size:10px;padding:2px 8px;border:1px solid #2a6db5;border-radius:4px;background:#fff;color:#2a6db5;cursor:pointer">⬇ Baixar PDF</button>
+        <button onclick="resetarCliente('${{nome}}')" style="font-size:10px;padding:2px 8px;border:1px solid #c0392b;border-radius:4px;background:#fff;color:#c0392b;cursor:pointer">↺ Resetar</button>
+      </div>`;
     }}else if(!pend){{relCell='<span class="note">fatura carregada</span>';}}
     tbody+=`<tr>
       <td><div class="cn">${{nome}}</div><div class="cc">Cód. ${{cf.cod}} · ${{cf.end}}</div></td>
@@ -723,17 +954,28 @@ async function carregar(){{
   const emissoes=(d.emissoes||[]).slice().reverse();
   const tbHist=document.getElementById("tbody-hist");
   if(!emissoes.length){{
-    tbHist.innerHTML='<tr><td colspan="7" style="text-align:center;color:var(--txt3);padding:20px">Nenhum relatório emitido ainda</td></tr>';
+    tbHist.innerHTML='<tr><td colspan="8" style="text-align:center;color:var(--txt3);padding:20px">Nenhum relatório emitido ainda</td></tr>';
   }}else{{
-    tbHist.innerHTML=emissoes.map(e=>`<tr>
-      <td style="white-space:nowrap">${{e.data}}</td>
-      <td style="font-weight:600">${{e.cliente}}</td>
-      <td><span class="badge badge-mes" style="font-size:10px">${{e.ref_mes}}</span></td>
-      <td class="r">${{BRL(e.faturamento)}}</td>
-      <td class="r">${{e.consumo_kwh?e.consumo_kwh.toLocaleString("pt-BR")+" kWh":"—"}}</td>
-      <td class="r">${{e.saldo_kwh?e.saldo_kwh.toLocaleString("pt-BR")+" kWh":"—"}}</td>
-      <td style="font-size:11px;color:var(--txt3)">${{e.observacoes||"—"}}</td>
-    </tr>`).join("");
+    tbHist.innerHTML=emissoes.map(e=>{{
+      let emailCell;
+      if(e.email_enviado){{
+        emailCell=`<span style="font-size:10px;color:var(--grn)">✓ ${{e.email_enviado}}<br><span style="color:var(--txt3)">${{e.email_data||""}}</span></span>`;
+      }}else if(CFG[e.cliente]?.email===null||CFG[e.cliente]?.email===undefined){{
+        emailCell='<span style="font-size:10px;color:var(--txt3)">Não configurado</span>';
+      }}else{{
+        emailCell=`<button onclick="reenviarEmail('${{e.cliente}}')" style="font-size:10px;padding:3px 10px;border:1px solid var(--sol);border-radius:5px;background:#fff;color:var(--sol);cursor:pointer;font-weight:600">Reenviar</button>`;
+      }}
+      return `<tr>
+        <td style="white-space:nowrap">${{e.data}}</td>
+        <td style="font-weight:600">${{e.cliente}}</td>
+        <td><span class="badge badge-mes" style="font-size:10px">${{e.ref_mes}}</span></td>
+        <td class="r">${{BRL(e.faturamento)}}</td>
+        <td class="r">${{e.consumo_kwh?e.consumo_kwh.toLocaleString("pt-BR")+" kWh":"—"}}</td>
+        <td class="r">${{e.saldo_kwh?e.saldo_kwh.toLocaleString("pt-BR")+" kWh":"—"}}</td>
+        <td>${{emailCell}}</td>
+        <td style="font-size:11px;color:var(--txt3)">${{e.observacoes||"—"}}</td>
+      </tr>`;
+    }}).join("");
   }}
   // Contratos
   let chtml="";
