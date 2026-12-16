@@ -42,7 +42,7 @@ CLIENTES_CONFIG = {
     "Oasis Design":   {"cod":"3079816",    "cod_instalacao":"1214090",   "end":"Águas Claras",     "email":"admoasisdesign@gmail.com",           "tarifa_neo":0.95975,"tarifa_mtec":0.76780,"desconto":0.20,"fim":"Mar/27","prog":58},
     "Bello Trigo":    {"cod":"3140795",    "cod_instalacao":"1396714",   "end":"Jardim Botânico",  "email":"joselaidepereira@gmail.com",         "tarifa_neo":0.98049,"tarifa_mtec":0.78439,"desconto":0.20,"fim":"Ago/27","prog":42},
     "Versato":        {"cod":"—",          "cod_instalacao":None,         "end":"Brasília-DF",      "email":"versato.adm@gmail.com",              "tarifa_neo":1.03640,"tarifa_mtec":0.82912,"desconto":0.20,"fim":"Ago/27","prog":42},
-    "Ki Preço":       {"cod":"1058345009", "cod_instalacao":"1058345009","end":"Recanto das Emas", "email":None,                                 "tarifa_neo":1.07400,"tarifa_mtec":0.83772,"desconto":0.22,"fim":"Nov/28","prog":4},
+    "Ki Preço":       {"cod":"1058345009", "cod_instalacao":"1058345009","end":"Recanto das Emas", "email":"mercadokipreco205@gmail.com",          "tarifa_neo":1.07400,"tarifa_mtec":0.83772,"desconto":0.22,"fim":"Nov/28","prog":4},
 }
 ORDEM = ["Real Evolution","SQS 314","Oasis Design","Bello Trigo","Versato","Ki Preço"]
 
@@ -152,6 +152,94 @@ def registrar_emissao(cliente: str, ref_mes: str, valores: dict, observacoes: st
     salvar(d)
 
 # ── Envio de e-mail via Resend ────────────────────────────────
+def enviar_email_boleto(cliente: str, boleto_bytes: bytes, relatorio_bytes: bytes, ref_mes: str, valores: dict) -> dict:
+    """Envia boleto + relatório por e-mail ao cliente via Resend."""
+    cfg      = CLIENTES_CONFIG.get(cliente, {})
+    email_to = cfg.get("email")
+    if not email_to:
+        return {"ok": False, "motivo": f"E-mail do cliente '{cliente}' não configurado."}
+    if not RESEND_API_KEY:
+        return {"ok": False, "motivo": "RESEND_API_KEY não configurada no servidor."}
+
+    brl = lambda v: f"R$ {float(v):,.2f}".replace(",","X").replace(".",",").replace("X",".")
+    vc       = valores.get("valor_com_desconto", 0)
+    vs       = valores.get("valor_sem_desconto", 0)
+    consumo  = valores.get("consumo_faturavel",  0)
+    economia = round(vs - vc, 2) if vs and vc else 0
+    desconto = int(cfg.get("desconto", 0) * 100)
+
+    corpo_html = f"""
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#333">
+      <div style="background:#8dc63f;padding:20px 28px;border-radius:8px 8px 0 0">
+        <h2 style="color:#fff;margin:0;font-size:20px">Patuá Solar</h2>
+        <p style="color:rgba(255,255,255,.85);margin:4px 0 0;font-size:13px">Cobrança mensal — {ref_mes.upper()}</p>
+      </div>
+      <div style="background:#f9f9f9;padding:28px;border-radius:0 0 8px 8px;border:1px solid #e4e4e0;border-top:none">
+        <p style="margin:0 0 16px">Prezado(a) cliente,</p>
+        <p style="margin:0 0 20px">Segue em anexo o <strong>boleto de cobrança</strong> e o <strong>relatório detalhado de créditos de energia</strong> referentes ao mês de <strong>{ref_mes}</strong>.</p>
+        <table style="width:100%;border-collapse:collapse;margin-bottom:20px">
+          <tr style="background:#fff;border:1px solid #e4e4e0">
+            <td style="padding:12px 14px;font-size:13px;color:#666">Consumo faturável</td>
+            <td style="padding:12px 14px;font-size:14px;font-weight:600;text-align:right">{(consumo or 0):,} kWh</td>
+          </tr>
+          <tr style="background:#f9f9f9;border:1px solid #e4e4e0">
+            <td style="padding:12px 14px;font-size:13px;color:#666">Valor Neoenergia (referência)</td>
+            <td style="padding:12px 14px;font-size:14px;text-align:right">{brl(vs)}</td>
+          </tr>
+          <tr style="background:#fff;border:1px solid #e4e4e0">
+            <td style="padding:12px 14px;font-size:13px;color:#666">Valor Patuá ({desconto}% desconto)</td>
+            <td style="padding:12px 14px;font-size:14px;font-weight:700;color:#2d7a3a;text-align:right">{brl(vc)}</td>
+          </tr>
+          <tr style="background:#e8f5eb;border:1px solid #b8dbbe">
+            <td style="padding:12px 14px;font-size:13px;font-weight:600;color:#2d7a3a">Economia gerada</td>
+            <td style="padding:12px 14px;font-size:16px;font-weight:700;color:#2d7a3a;text-align:right">{brl(economia)}</td>
+          </tr>
+        </table>
+        <p style="font-size:13px;margin:0 0 8px">📎 <strong>Anexos:</strong></p>
+        <ul style="font-size:13px;color:#555;margin:0 0 20px;padding-left:20px">
+          <li>Boleto Patuá Solar — {ref_mes}</li>
+          <li>Relatório de créditos detalhado</li>
+        </ul>
+        <hr style="border:none;border-top:1px solid #e4e4e0;margin:20px 0">
+        <p style="font-size:12px;color:#aaa;margin:0">
+          Patuá Solar · Asa Sul CLS 312 Bloco D loja 34, Brasília-DF<br>
+          mtecenergia.com.br · (61) 3465-3366
+        </p>
+      </div>
+    </div>
+    """
+
+    mes_safe    = ref_mes.replace("/","-")
+    cliente_safe = cliente.replace(" ","_")
+    attachments = [
+        {"filename": f"Boleto_Patua_{cliente_safe}_{mes_safe}.pdf",   "content": base64.b64encode(boleto_bytes).decode()},
+        {"filename": f"Relatorio_Patua_{cliente_safe}_{mes_safe}.pdf","content": base64.b64encode(relatorio_bytes).decode()},
+    ]
+
+    payload = {
+        "from":        EMAIL_REMETENTE,
+        "to":          [email_to],
+        "reply_to":    EMAIL_REPLY_TO,
+        "subject":     f"Patuá Solar — Boleto e Relatório {ref_mes}",
+        "html":        corpo_html,
+        "attachments": attachments,
+    }
+
+    try:
+        resp = httpx.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code in (200, 201):
+            return {"ok": True, "email_to": email_to, "id": resp.json().get("id")}
+        else:
+            return {"ok": False, "motivo": f"Resend retornou {resp.status_code}: {resp.text}"}
+    except Exception as e:
+        return {"ok": False, "motivo": str(e)}
+
+
 def enviar_email_relatorio(cliente: str, pdf_bytes: bytes, ref_mes: str, valores: dict) -> dict:
     """Envia o relatório PDF por e-mail ao cliente via Resend."""
     cfg      = CLIENTES_CONFIG.get(cliente, {})
@@ -511,6 +599,69 @@ async def api_relatorio(cliente: str = Form(...), observacoes: str = Form("")):
                              "X-Email-Status": "sent" if email_result.get("ok") else "skipped",
                              "X-Email-To": email_result.get("email_to","") or ""})
 
+@app.post("/api/boleto")
+async def api_boleto(cliente: str = Form(...), boleto: UploadFile = File(...)):
+    """Recebe o boleto do banco (PDF), regera o relatório e envia ambos por email ao cliente."""
+    if cliente not in CLIENTES_CONFIG:
+        raise HTTPException(400, f"Cliente '{cliente}' não encontrado")
+    if not boleto.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Envie um arquivo PDF")
+    d = carregar()
+    c = d["clientes"].get(cliente, {})
+    if c.get("status") == "aguardando":
+        raise HTTPException(422, "Processe a fatura Neoenergia deste cliente antes de enviar o boleto.")
+    cfg = CLIENTES_CONFIG[cliente]
+    if not cfg.get("email"):
+        raise HTTPException(422, f"E-mail do cliente '{cliente}' não está configurado.")
+
+    boleto_bytes = await boleto.read()
+
+    # Regera o relatório para anexar junto
+    try:
+        relatorio_bytes = gerar_relatorio_pdf(cliente)
+    except Exception as e:
+        raise HTTPException(500, f"Erro ao gerar relatório para anexo: {e}")
+
+    ref_mes = c.get("ref_mes", "—")
+    valores = {
+        "valor_sem_desconto": c.get("valor_sem_desconto"),
+        "valor_com_desconto": c.get("valor_com_desconto"),
+        "consumo_faturavel":  c.get("consumo_faturavel"),
+        "saldo_creditos":     c.get("saldo_creditos"),
+    }
+
+    result = enviar_email_boleto(cliente, boleto_bytes, relatorio_bytes, ref_mes, valores)
+    if not result.get("ok"):
+        raise HTTPException(500, f"Erro no envio de e-mail: {result.get('motivo')}")
+
+    # Registra o envio do boleto no estado do cliente
+    agora = datetime.now().strftime("%d/%m/%Y %H:%M")
+    d2 = carregar()
+    d2["clientes"][cliente]["data_boleto_enviado"] = agora
+    d2["clientes"][cliente]["data_relatorio"] = d2["clientes"][cliente].get("data_relatorio") or agora
+    # Atualiza emissão no histórico
+    if "emissoes" not in d2:
+        d2["emissoes"] = []
+    em = next((e for e in reversed(d2["emissoes"]) if e["cliente"] == cliente), None)
+    if em:
+        em["email_enviado"]  = result.get("email_to")
+        em["email_data"]     = agora
+        em["boleto_enviado"] = True
+    else:
+        d2["emissoes"].append({
+            "data": agora, "cliente": cliente, "ref_mes": ref_mes,
+            "faturamento": c.get("valor_com_desconto"),
+            "consumo_kwh": c.get("consumo_faturavel"),
+            "saldo_kwh":   c.get("saldo_creditos"),
+            "observacoes": "",
+            "email_enviado": result.get("email_to"),
+            "email_data":    agora,
+            "boleto_enviado": True,
+        })
+    salvar(d2)
+    return {"ok": True, "email_to": result.get("email_to"), "cliente": cliente, "ref_mes": ref_mes}
+
+
 @app.get("/api/relatorio/{cliente}")
 async def api_relatorio_download(cliente: str):
     """Baixa (ou regera) o relatório do cliente atual — útil quando o PDF não foi salvo."""
@@ -624,6 +775,29 @@ def html_page(modo: str) -> str:
       </div>
     </section>
     <section>
+      <div class="section-title">Enviar boleto ao cliente</div>
+      <div class="upload-card">
+        <div class="upload-top">
+          <div>
+            <select id="sel-cliente-bol">
+              <option value="">Selecione o cliente...</option>
+              <option>Real Evolution</option><option>SQS 314</option>
+              <option>Oasis Design</option><option>Bello Trigo</option><option>Versato</option>
+              <option>Ki Preço</option>
+            </select>
+            <label class="file-btn" for="file-boleto"><span id="file-boleto-txt">Escolher boleto PDF</span></label>
+            <input type="file" id="file-boleto" accept=".pdf" style="display:none">
+            <span id="file-boleto-name" class="file-name">Nenhum arquivo</span>
+          </div>
+          <button id="btn-boleto" onclick="enviarBoleto()">Enviar boleto + relatório por e-mail</button>
+        </div>
+        <div style="margin-top:10px;font-size:11px;color:#9a9a94">
+          📎 Serão enviados automaticamente ao cliente: boleto da Patuá + relatório de créditos do mês.
+        </div>
+        <div id="bol-resultado" class="upload-resultado" style="display:none"></div>
+      </div>
+    </section>
+    <section>
       <div class="section-title">Gerar relatório mensal</div>
       <div class="upload-card">
         <div class="upload-top">
@@ -655,6 +829,37 @@ document.getElementById("file-input").addEventListener("change", function() {
   document.getElementById("file-name").textContent = this.files[0]?.name || "Nenhum arquivo";
   document.getElementById("file-label-txt").textContent = "PDF selecionado ✓";
 });
+document.getElementById("file-boleto").addEventListener("change", function() {
+  document.getElementById("file-boleto-name").textContent = this.files[0]?.name || "Nenhum arquivo";
+  document.getElementById("file-boleto-txt").textContent = "Boleto selecionado ✓";
+});
+async function enviarBoleto() {
+  const cliente=document.getElementById("sel-cliente-bol").value;
+  const file=document.getElementById("file-boleto").files[0];
+  const btn=document.getElementById("btn-boleto");
+  const res=document.getElementById("bol-resultado");
+  if(!cliente){alert("Selecione um cliente.");return;}
+  if(!file){alert("Selecione o arquivo PDF do boleto.");return;}
+  btn.disabled=true;btn.textContent="Enviando...";res.style.display="none";
+  const form=new FormData();form.append("cliente",cliente);form.append("boleto",file);
+  try{
+    const r=await fetch("/api/boleto",{method:"POST",body:form});
+    const rj=await r.json();
+    if(!r.ok){
+      res.className="upload-resultado res-err";
+      res.innerHTML="<strong>Erro:</strong> "+(rj.detail||"Falha no envio.");
+    }else{
+      res.className="upload-resultado res-ok";
+      res.innerHTML=`✓ E-mail enviado com sucesso para <strong>${rj.email_to}</strong><br>
+        <span style="font-size:12px">Boleto + relatório de ${rj.ref_mes} entregues.</span>`;
+      await carregar();
+    }
+    res.style.display="block";
+  }catch(e){
+    res.className="upload-resultado res-err";res.innerHTML="Erro: "+e.message;res.style.display="block";
+  }
+  btn.disabled=false;btn.textContent="Enviar boleto + relatório por e-mail";
+}
 async function enviarFatura() {
   const cliente=document.getElementById("sel-cliente").value;
   const file=document.getElementById("file-input").files[0];
@@ -959,7 +1164,8 @@ async function carregar(){{
     tbHist.innerHTML=emissoes.map(e=>{{
       let emailCell;
       if(e.email_enviado){{
-        emailCell=`<span style="font-size:10px;color:var(--grn)">✓ ${{e.email_enviado}}<br><span style="color:var(--txt3)">${{e.email_data||""}}</span></span>`;
+        const icon=e.boleto_enviado?"📎 ":"✉ ";
+        emailCell=`<span style="font-size:10px;color:var(--grn)">${{icon}}${{e.email_enviado}}<br><span style="color:var(--txt3)">${{e.email_data||""}}</span></span>`;
       }}else if(CFG[e.cliente]?.email===null||CFG[e.cliente]?.email===undefined){{
         emailCell='<span style="font-size:10px;color:var(--txt3)">Não configurado</span>';
       }}else{{
