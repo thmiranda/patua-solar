@@ -575,29 +575,10 @@ async def api_relatorio(cliente: str = Form(...), observacoes: str = Form("")):
         "observacoes": observacoes.strip(),
     })
     salvar(d)
-    # Disparo automático de e-mail (não bloqueia o download em caso de falha)
-    email_result = enviar_email_relatorio(cliente, pdf_bytes, c.get("ref_mes","—"), {
-        "valor_sem_desconto": c.get("valor_sem_desconto"),
-        "valor_com_desconto": c.get("valor_com_desconto"),
-        "consumo_faturavel":  c.get("consumo_faturavel"),
-        "saldo_creditos":     c.get("saldo_creditos"),
-    })
-    if email_result.get("ok"):
-        # Registra envio no histórico de emissões
-        d2 = carregar()
-        em = next((e for e in reversed(d2.get("emissoes",[])) if e["cliente"]==cliente), None)
-        if em:
-            em["email_enviado"] = email_result.get("email_to")
-            em["email_data"]    = datetime.now().strftime("%d/%m/%Y %H:%M")
-            salvar(d2)
-    else:
-        print(f"[Email] Não enviado para {cliente}: {email_result.get('motivo')}")
-
+    # E-mail NÃO é enviado aqui: só ao subir o boleto (/api/boleto)
     nome = f"Relatorio_{cliente.replace(' ','_')}_{datetime.now().strftime('%Y%m')}.pdf"
     return Response(content=pdf_bytes, media_type="application/pdf",
-                    headers={"Content-Disposition": f'attachment; filename="{nome}"',
-                             "X-Email-Status": "sent" if email_result.get("ok") else "skipped",
-                             "X-Email-To": email_result.get("email_to","") or ""})
+                    headers={"Content-Disposition": f'attachment; filename="{nome}"'})
 
 @app.post("/api/boleto")
 async def api_boleto(cliente: str = Form(...), boleto: UploadFile = File(...)):
